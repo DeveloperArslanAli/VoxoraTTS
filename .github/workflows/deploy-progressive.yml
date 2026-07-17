@@ -1,0 +1,260 @@
+name: Deploy Progressive Rollout
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_ref:
+        description: Git ref to deploy
+        required: false
+        default: main
+        type: string
+      app_base_url:
+        description: Production base URL used for health/metrics checks
+        required: true
+        type: string
+      metrics_path:
+        description: Rollout metrics endpoint path
+        required: false
+        default: /api/health/rollout
+        type: string
+
+concurrency:
+  group: deploy-progressive-production
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: '20'
+
+jobs:
+  preflight:
+    name: Preflight Production Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_ref }}
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install dependencies (retry)
+        run: |
+          for attempt in 1 2 3; do
+            echo "npm ci attempt ${attempt}/3"
+            if npm ci; then
+              exit 0
+            fi
+
+            if [ "${attempt}" -lt 3 ]; then
+              echo "npm ci failed, retrying after cache verify..."
+              npm cache verify || true
+            fi
+          done
+
+          echo "npm ci failed after 3 attempts"
+          exit 1
+
+      - name: Run production readiness gate
+        run: npm run verify:prod
+        env:
+          NEXT_PUBLIC_SUPABASE_URL: https://placeholder.supabase.co
+          NEXT_PUBLIC_SUPABASE_ANON_KEY: placeholder-anon-key
+          SUPABASE_PUBLISHABLE_KEY: placeholder-publishable-key
+          SUPABASE_SERVICE_ROLE_KEY: placeholder-service-role-key
+          NEXT_PUBLIC_FIREBASE_API_KEY: placeholder-api-key
+          NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN: placeholder.firebaseapp.com
+          NEXT_PUBLIC_FIREBASE_PROJECT_ID: placeholder-project
+          NEXT_PUBLIC_FIREBASE_APP_ID: placeholder-app-id
+          NEXT_PUBLIC_APP_URL: https://placeholder.vercel.app
+          TTS_PRIMARY_API_KEY: placeholder-primary-key
+          TTS_BACKUP_API_KEY: placeholder-backup-key
+          CRON_SECRET: placeholder-cron-secret
+
+  rollout-5:
+    name: Rollout 5%
+    runs-on: ubuntu-latest
+    needs: preflight
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_ref }}
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Shift traffic to 5%
+        run: |
+          if [ -z "$ROLLOUT_WEBHOOK_URL" ]; then
+            echo "Missing secret: ROLLOUT_WEBHOOK_URL"
+            exit 1
+          fi
+
+          curl --fail --silent --show-error \
+            -X POST "$ROLLOUT_WEBHOOK_URL" \
+            -H "Authorization: Bearer $ROLLOUT_CONTROL_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"action\":\"rollout\",\"rollout_percent\":5,\"stage\":\"5%\",\"sha\":\"${GITHUB_SHA}\"}"
+        env:
+          ROLLOUT_WEBHOOK_URL: ${{ secrets.ROLLOUT_WEBHOOK_URL }}
+          ROLLOUT_CONTROL_TOKEN: ${{ secrets.ROLLOUT_CONTROL_TOKEN }}
+
+      - name: Evaluate 5% rollback thresholds
+        run: node scripts/quality/check-rollout-thresholds.mjs
+        env:
+          ROLLOUT_STAGE: '5%'
+          APP_BASE_URL: ${{ inputs.app_base_url }}
+          ROLLOUT_METRICS_PATH: ${{ inputs.metrics_path }}
+          METRICS_BEARER_TOKEN: ${{ secrets.ROLLOUT_METRICS_TOKEN }}
+          ERROR_RATE_THRESHOLD_PCT: '2.0'
+          P95_LATENCY_THRESHOLD_MS: '2500'
+          GENERATION_FAILURE_THRESHOLD_PCT: '1.5'
+
+      - name: Roll back 5% stage on failure
+        if: failure()
+        run: |
+          if [ -z "$ROLLBACK_WEBHOOK_URL" ]; then
+            echo "Missing secret: ROLLBACK_WEBHOOK_URL"
+            exit 1
+          fi
+
+          curl --fail --silent --show-error \
+            -X POST "$ROLLBACK_WEBHOOK_URL" \
+            -H "Authorization: Bearer $ROLLBACK_CONTROL_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"action\":\"rollback\",\"failed_stage\":\"5%\",\"sha\":\"${GITHUB_SHA}\"}"
+        env:
+          ROLLBACK_WEBHOOK_URL: ${{ secrets.ROLLBACK_WEBHOOK_URL }}
+          ROLLBACK_CONTROL_TOKEN: ${{ secrets.ROLLBACK_CONTROL_TOKEN }}
+
+  rollout-25:
+    name: Rollout 25%
+    runs-on: ubuntu-latest
+    needs: rollout-5
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_ref }}
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Shift traffic to 25%
+        run: |
+          if [ -z "$ROLLOUT_WEBHOOK_URL" ]; then
+            echo "Missing secret: ROLLOUT_WEBHOOK_URL"
+            exit 1
+          fi
+
+          curl --fail --silent --show-error \
+            -X POST "$ROLLOUT_WEBHOOK_URL" \
+            -H "Authorization: Bearer $ROLLOUT_CONTROL_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"action\":\"rollout\",\"rollout_percent\":25,\"stage\":\"25%\",\"sha\":\"${GITHUB_SHA}\"}"
+        env:
+          ROLLOUT_WEBHOOK_URL: ${{ secrets.ROLLOUT_WEBHOOK_URL }}
+          ROLLOUT_CONTROL_TOKEN: ${{ secrets.ROLLOUT_CONTROL_TOKEN }}
+
+      - name: Evaluate 25% rollback thresholds
+        run: node scripts/quality/check-rollout-thresholds.mjs
+        env:
+          ROLLOUT_STAGE: '25%'
+          APP_BASE_URL: ${{ inputs.app_base_url }}
+          ROLLOUT_METRICS_PATH: ${{ inputs.metrics_path }}
+          METRICS_BEARER_TOKEN: ${{ secrets.ROLLOUT_METRICS_TOKEN }}
+          ERROR_RATE_THRESHOLD_PCT: '1.5'
+          P95_LATENCY_THRESHOLD_MS: '2200'
+          GENERATION_FAILURE_THRESHOLD_PCT: '1.0'
+
+      - name: Roll back 25% stage on failure
+        if: failure()
+        run: |
+          if [ -z "$ROLLBACK_WEBHOOK_URL" ]; then
+            echo "Missing secret: ROLLBACK_WEBHOOK_URL"
+            exit 1
+          fi
+
+          curl --fail --silent --show-error \
+            -X POST "$ROLLBACK_WEBHOOK_URL" \
+            -H "Authorization: Bearer $ROLLBACK_CONTROL_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"action\":\"rollback\",\"failed_stage\":\"25%\",\"sha\":\"${GITHUB_SHA}\"}"
+        env:
+          ROLLBACK_WEBHOOK_URL: ${{ secrets.ROLLBACK_WEBHOOK_URL }}
+          ROLLBACK_CONTROL_TOKEN: ${{ secrets.ROLLBACK_CONTROL_TOKEN }}
+
+  rollout-100:
+    name: Rollout 100%
+    runs-on: ubuntu-latest
+    needs: rollout-25
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_ref }}
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Shift traffic to 100%
+        run: |
+          if [ -z "$ROLLOUT_WEBHOOK_URL" ]; then
+            echo "Missing secret: ROLLOUT_WEBHOOK_URL"
+            exit 1
+          fi
+
+          curl --fail --silent --show-error \
+            -X POST "$ROLLOUT_WEBHOOK_URL" \
+            -H "Authorization: Bearer $ROLLOUT_CONTROL_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"action\":\"rollout\",\"rollout_percent\":100,\"stage\":\"100%\",\"sha\":\"${GITHUB_SHA}\"}"
+        env:
+          ROLLOUT_WEBHOOK_URL: ${{ secrets.ROLLOUT_WEBHOOK_URL }}
+          ROLLOUT_CONTROL_TOKEN: ${{ secrets.ROLLOUT_CONTROL_TOKEN }}
+
+      - name: Evaluate 100% rollback thresholds
+        run: node scripts/quality/check-rollout-thresholds.mjs
+        env:
+          ROLLOUT_STAGE: '100%'
+          APP_BASE_URL: ${{ inputs.app_base_url }}
+          ROLLOUT_METRICS_PATH: ${{ inputs.metrics_path }}
+          METRICS_BEARER_TOKEN: ${{ secrets.ROLLOUT_METRICS_TOKEN }}
+          ERROR_RATE_THRESHOLD_PCT: '1.0'
+          P95_LATENCY_THRESHOLD_MS: '2000'
+          GENERATION_FAILURE_THRESHOLD_PCT: '0.75'
+
+      - name: Roll back 100% stage on failure
+        if: failure()
+        run: |
+          if [ -z "$ROLLBACK_WEBHOOK_URL" ]; then
+            echo "Missing secret: ROLLBACK_WEBHOOK_URL"
+            exit 1
+          fi
+
+          curl --fail --silent --show-error \
+            -X POST "$ROLLBACK_WEBHOOK_URL" \
+            -H "Authorization: Bearer $ROLLBACK_CONTROL_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "{\"action\":\"rollback\",\"failed_stage\":\"100%\",\"sha\":\"${GITHUB_SHA}\"}"
+        env:
+          ROLLBACK_WEBHOOK_URL: ${{ secrets.ROLLBACK_WEBHOOK_URL }}
+          ROLLBACK_CONTROL_TOKEN: ${{ secrets.ROLLBACK_CONTROL_TOKEN }}
